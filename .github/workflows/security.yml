@@ -14,14 +14,16 @@ name: security
 # 2. A pull request from a fork or anybody else (event pull_request_target): the code of the pull request is NEVER checked out
 #    or run here, and the agent has no token that can merge. A step without the agent saves the pull request's metadata and diff
 #    as data, the agent only reads them (everything in the pull request is untrusted and may try to give it orders) with no shell
-#    and no GitHub token, writes one comment and a decision, and a step without the agent posts the comment. A separate step
-#    without the agent merges only if the decision says so AND fixed rules hold (small change, no workflow / dependency /
-#    build-script / install-script files, CI green).
+#    and no GitHub token, and writes one comment and a decision. The job that runs the agent stops there. A separate job, without
+#    the agent, takes the two files as an artifact, posts the comment and merges only if the decision says so AND fixed rules hold
+#    (small change, no workflow / dependency / build-script / install-script files, CI green). The token that can merge is never in
+#    the same job as the agent, so poisoning GITHUB_ENV / GITHUB_PATH in the judgement cannot reach it.
 #
-# What the agent cannot do, in any job: set a variable for a later step (`GITHUB_ENV` and `GITHUB_PATH` are turned aside in the
-# jobs that run it with a shell, so an injected BASH_ENV cannot reach the step that holds the token), or merge by itself where a
-# later step decides. What it can still do is talk to the network, so an injection that makes it run code can leak its API key:
-# treat the key as disposable and rotate it when a pull request from a stranger looks like it tried.
+# What the agent cannot do: reach the token that merges a pull request from somebody else, or merge by itself in that flow.
+# `GITHUB_ENV` and `GITHUB_PATH` are turned aside wherever it runs, but in a job where it also has a shell it has that job's
+# token anyway: the environment files are a narrowing, not a boundary (see pi's security notes: only an OS-level sandbox is one).
+# What it can still do is talk to the network, so an injection that makes it run code can leak its API key: treat the key as
+# disposable and rotate it when a pull request from a stranger looks like it tried.
 # 3. Once a week (a weekday and hour of its own per repository, so the usage is spread over the week), and by hand: the agent
 #    merges the open Dependabot pull requests whose checks pass, handles the open Dependabot alerts, reads the whole repository,
 #    fixes the vulnerabilities, opens a pull request and merges it once the checks pass. A first step decides in a few seconds
@@ -204,7 +206,7 @@ jobs:
                   [ -n "$GH_TOKEN" ] || { echo "no WEEKLY_SECURITY_TOKEN: not merging"; exit 0; }
                   [ -f "$DECISION" ] || { echo "no decision file: not merging"; exit 0; }
                   [ "$(jq -r '.merge|type' "$DECISION" 2>/dev/null)" = "boolean" ] || { echo "malformed decision file: not merging"; exit 0; }
-                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "not merged: $(jq -r '.reason' "$DECISION")"; exit 0; }
+                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "the agent decided not to merge"; exit 0; }
                   why=$(unfinished) && { say "Not merged automatically: $why."; exit 0; }
                   # the head now: the review may have pushed a fix
                   SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
@@ -224,14 +226,12 @@ jobs:
         timeout-minutes: 60
         permissions:
             contents: read
-            pull-requests: write
+            pull-requests: read
         steps:
             # The BASE branch only: the code of the pull request is never checked out, built or run in this job.
             - uses: actions/checkout@v4
               with:
                   fetch-depth: 1
-            - name: Decision file
-              run: echo "DECISION=$RUNNER_TEMP/decision.json" >> "$GITHUB_ENV"
             - uses: actions/setup-node@v4
               with:
                   node-version: 24
@@ -259,6 +259,13 @@ jobs:
               timeout-minutes: 30
               env:
                   OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+                  # The agent must not set the environment of the next step. It has no shell, but the write
+                  # tool accepts absolute paths: without this, a file of the pull request could make it write
+                  # BASH_ENV to the real GITHUB_ENV. This job has no token that can merge, so the poisoning
+                  # could only reach the upload below; the privileged steps are in another job.
+                  GITHUB_ENV: ${{ runner.temp }}/env.ignored
+                  GITHUB_PATH: ${{ runner.temp }}/path.ignored
+                  GITHUB_OUTPUT: ${{ runner.temp }}/output.ignored
               run: |
                   read -r -d '' PROMPT <<'PROMPT' || true
                       REPO: ${{ github.repository }}
@@ -291,6 +298,36 @@ jobs:
                       "$PROMPT" >"$RUNNER_TEMP/pi-output.log"
                   # The output is not printed: an injected answer could contain the key from the environment.
                   echo "agent output written to $RUNNER_TEMP/pi-output.log"
+            - name: Keep the judgement for the next job (no agent)
+              uses: actions/upload-artifact@v4
+              with:
+                  name: judgement
+                  path: |
+                      ${{ runner.temp }}/comment.md
+                      ${{ runner.temp }}/decision.json
+                  if-no-files-found: ignore
+                  retention-days: 1
+
+    external_merge:
+        name: Merge of a pull request from somebody else
+        needs: external
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        permissions:
+            contents: read
+            pull-requests: write
+        steps:
+            # The BASE branch only. The token that merges is in this job, not in the job that runs the agent, so
+            # poisoning GITHUB_ENV / GITHUB_PATH in the judgement cannot reach it.
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 1
+            - name: Download the judgement of the previous job (no agent)
+              uses: actions/download-artifact@v4
+              continue-on-error: true
+              with:
+                  name: judgement
+                  path: ${{ runner.temp }}
             - name: Post the comment of the judgement
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -305,13 +342,14 @@ jobs:
                     exit 0
                   fi
                   gh pr comment "$PR" --body-file "$body"
-            # Without Claude: the fixed rules decide, whatever the decision file says.
+            # Without the agent: the fixed rules decide, whatever the decision file says.
             - name: Merge if the decision and the fixed rules agree
               env:
                   BASE: ${{ github.base_ref }}
                   GH_TOKEN: ${{ secrets.WEEKLY_SECURITY_TOKEN }}
                   PR: ${{ github.event.pull_request.number }}
                   SHA: ${{ github.event.pull_request.head.sha }}
+                  DECISION: ${{ runner.temp }}/decision.json
               run: |
                   say() { echo "$1"; gh pr comment "$PR" --body "$1" || true; }
                   # A pull request that looks unfinished is never merged automatically (draft, WIP / do-not-merge in the title, labels,
@@ -347,7 +385,7 @@ jobs:
                   [ -n "$GH_TOKEN" ] || { echo "no WEEKLY_SECURITY_TOKEN: not merging"; exit 0; }
                   [ -f "$DECISION" ] || { echo "no decision file: not merging"; exit 0; }
                   [ "$(jq -r '.merge|type' "$DECISION" 2>/dev/null)" = "boolean" ] || { echo "malformed decision file: not merging"; exit 0; }
-                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "the agent decided not to merge: $(jq -r '.reason' "$DECISION")"; exit 0; }
+                  [ "$(jq -r '.merge' "$DECISION")" = "true" ] || { echo "the agent decided not to merge"; exit 0; }
                   # the head must still be the one that was judged
                   [ "$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" = "$SHA" ] || { echo "the pull request changed after the judgement"; exit 0; }
                   why=$(unfinished) && { say "Not merged automatically: $why."; exit 0; }
