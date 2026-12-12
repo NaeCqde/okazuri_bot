@@ -39,13 +39,15 @@ DLsite のオカズリ(LBL レーベル)雑誌の掲載作品を検索する Dis
 - `/magazine`(旧 `from_work`): 作品名から雑誌を探す。
 
 検索結果は `searchMultiple` で複数クエリを順に検索し、`resultToText` で整形、`splitText` で 2000 文字ごとに分けて返信する。
-号が見つからない(`NotFoundError`)ときは利用者向けの案内のみ。それ以外の失敗は汎用メッセージを返し、`ERROR_LOG_WEBHOOK` にエラーを通知する。
+号が見つからない(`NotFoundError`)ときは利用者向けの案内のみ。okazuri-search-api が時間内に答えない(`isTimeoutError`)ときは「検索が時間内に終わりませんでした」と返し、開発者への通知はしない。それ以外の失敗は汎用メッセージを返し、`ERROR_LOG_WEBHOOK` にエラーを通知する。
 
 ## 検索
 
 - オカズリ検索 API: `GET {OKAZURI_API_URL}/okazuri/search?q=…&live=off`。応答の JSON のキーは snake_case(`is_legal`、`translation_ja` など)。
 - URL からタイトル: `GET {OKAZURI_API_URL}/okazuri/title?url=…`(1 回に 10 件まで。`titlesByUrls` が分けて呼ぶ)。
 - `GET /:engine/search`、`GET /:engine/images/search`: engine は `google` か `bing`。`q` は 1〜150 文字、`start` は 0 以上(任意)。
+
+okazuri-search-api への fetch は、答えが返らないときに操作が固まらないよう `AbortSignal.timeout` で打ち切る。検索(`/okazuri/search`、google の `/search`)とローマ字変換(`/romaji`)は 8 秒(`OKAZURI_SEARCH_TIMEOUT_MS`、`OKAZURI_ROMAJI_TIMEOUT_MS`)、題名の取得(`/okazuri/title`)は API がページを読むため 15 秒(`OKAZURI_TITLE_TIMEOUT_MS`)。打ち切りは `TimeoutError`/`AbortError` として例外になり、`isTimeoutError` で時間切れと見分ける。
 
 ## 雑誌の取得 `POST /api/bot/internal/fetch-magazines`
 
