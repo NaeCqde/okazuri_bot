@@ -1,3 +1,4 @@
+import { OKAZURI_SEARCH_TIMEOUT_MS, OKAZURI_TITLE_TIMEOUT_MS } from '../consts';
 import type { SearchResult } from '../types';
 
 /**
@@ -12,14 +13,20 @@ import type { SearchResult } from '../types';
  * translationJa(API では translation_ja)は、日本語を含まない検索語(英語、ローマ字)の日本語訳(同じく API が取り、その題名の作品も結果に含めている)。なければ null。
  * translation は、日本語の検索語の英語訳(API が Hitomi.La か Google 翻訳で取り、その題名の作品も結果に含めている)。なければ null。
  * 翻訳エンジンは translator(auto: Hitomi.La、だめなら Google 翻訳 / hitomi / google / none)。既定は auto。
+ *
+ * API が timeoutMs のうちに答えなければ打ち切って例外にする(呼び出し側が時間切れのメッセージを返す)。
+ * 打ち切らないと、API が答えないときに操作がそのまま固まる。
  */
 export async function searchOkazuri(
     api: string,
-    query: string
+    query: string,
+    timeoutMs: number = OKAZURI_SEARCH_TIMEOUT_MS
 ): Promise<{ query: string; results: SearchResult[]; translation: string | null; translationJa: string | null }> {
     if (!query) throw Error('okazuri: Title not found');
 
-    const resp = await fetch(api + `/okazuri/search?q=${encodeURIComponent(query)}&live=off`);
+    const resp = await fetch(api + `/okazuri/search?q=${encodeURIComponent(query)}&live=off`, {
+        signal: AbortSignal.timeout(timeoutMs),
+    });
 
     if (!resp.ok) {
         throw Error(
@@ -52,13 +59,20 @@ const TITLE_URLS_PER_REQUEST = 10;
  *
  * API は保存済みの作品から答え、なければページを読む。URL に余計なもの(クエリ、#以降)が付いていてもよい。
  * 対応していないサイトや、取れなかった URL は除く。API が答えなかったときは例外にする。
+ * API が timeoutMs のうちに答えなければ打ち切って例外にする(ページを読むので、検索より長く待つ)。
  */
-export async function titlesByUrls(api: string, urls: string[]): Promise<string[]> {
+export async function titlesByUrls(
+    api: string,
+    urls: string[],
+    timeoutMs: number = OKAZURI_TITLE_TIMEOUT_MS
+): Promise<string[]> {
     const titles: string[] = [];
 
     for (let i = 0; i < urls.length; i += TITLE_URLS_PER_REQUEST) {
         const part = urls.slice(i, i + TITLE_URLS_PER_REQUEST);
-        const resp = await fetch(`${api}/okazuri/title?${part.map((url) => `url=${encodeURIComponent(url)}`).join('&')}`);
+        const resp = await fetch(`${api}/okazuri/title?${part.map((url) => `url=${encodeURIComponent(url)}`).join('&')}`, {
+            signal: AbortSignal.timeout(timeoutMs),
+        });
 
         if (!resp.ok) {
             throw Error(

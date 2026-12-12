@@ -4,6 +4,7 @@ import { ApplicationIntegrationType, Locale, PermissionFlagsBits } from 'discord
 import { buttonStyle, makeActionRow, makeButton, makeMessageCommand } from 'discord-hono';
 
 import { searchHandler, titlesFromUrls } from '../cmd_handler';
+import { isTimeoutError, TIMEOUT_MESSAGE } from '../consts';
 import { getUrls } from '../formatter';
 import { factory } from '../init';
 import { reply } from '../reply';
@@ -70,7 +71,23 @@ export const searchComponent = factory.component(SEARCH_BUTTON, (c) => {
             components: [],
         });
 
-        const queries: string[] = await titlesFromUrls(c.env.OKAZURI_API_URL, state.urls);
+        let queries: string[] = [];
+        let timedOut = false;
+
+        try {
+            queries = await titlesFromUrls(c.env.OKAZURI_API_URL, state.urls);
+        } catch (e) {
+            // 題名の取得が時間内に終わらなかった(okazuri-search-api が答えない)。待たせ続けず、返事をする
+            if (!isTimeoutError(e)) throw e;
+
+            timedOut = true;
+        }
+
+        if (timedOut) {
+            await reply(c, [TIMEOUT_MESSAGE], false);
+
+            return;
+        }
 
         if (!queries.length) {
             await reply(c, ['# 検索結果\n## なし'], false);

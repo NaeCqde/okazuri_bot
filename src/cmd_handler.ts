@@ -2,6 +2,7 @@ import type { CommandContext, ComponentContext } from 'discord-hono';
 import { drizzle } from 'drizzle-orm/d1';
 import { ERROR_MESSAGE } from './consts';
 import { MAX_REPLY_MESSAGES, WEB_SEARCH_URL } from './consts';
+import { isTimeoutError, TIMEOUT_MESSAGE } from './consts';
 import { createErrorLog, resultToText, splitTextWithin } from './formatter';
 import { NotFoundError, toNumber } from './magazines';
 import { reply } from './reply';
@@ -57,6 +58,13 @@ export async function searchHandler(
                 ['掲載されている雑誌が見つかりませんでした。作品名を確認してください。'],
                 editOriginal
             );
+
+            return;
+        }
+
+        // okazuri-search-api が時間内に答えなかった。待たせ続けず、検索が終わらなかったことを伝える(開発者への通知はしない)
+        if (isTimeoutError(e)) {
+            await reply(ctx, [TIMEOUT_MESSAGE], editOriginal);
 
             return;
         }
